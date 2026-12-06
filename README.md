@@ -197,10 +197,17 @@ Actions → *oci-arm-grab* → **Run workflow**。看日志：
 
 1. **另一台常开的机器**（家里的 NAS / 树莓派 / 安卓 Termux / 别人的 VPS）跑 Bash 版：
    ```bash
-   git clone https://github.com/alexpua/oci-arm-catcher.git && cd oci-arm-catcher
+   # 方式一（推荐）：用本仓库内联好的脚本，不受上游目录变动影响
+   git clone https://github.com/Tranqmanor/oci-arm-grab.git && cd oci-arm-grab
    pip install oci-cli && oci setup config
-   cp .env.example .env && vi .env      # 值照抄本机 oci-arm-catcher\.env
+   vi .env                            # 键值照抄本机 oci-arm-catcher\.env（脚本读同目录 .env）
    nohup ./oci-arm-catcher.sh > catcher.log 2>&1 &
+
+   # 方式二：上游原版。注意 2026-10-27 起仓库改名 deeplabua/、bash 版挪进 legacy/，
+   # 且 .env 必须和脚本放同一目录（不是仓库根目录）
+   git clone https://github.com/deeplabua/oci-arm-catcher.git && cd oci-arm-catcher
+   cp .env.example legacy/.env && vi legacy/.env
+   nohup ./legacy/oci-arm-catcher.sh > catcher.log 2>&1 &
    ```
    这条是 24/7 秒级轮询，比 cron 更密，且不依赖第三方。
 2. **先建一台免费的 AMD 小机器**（`VM.Standard.E2.1.Micro`，ARM 额度之外的另一份免费
