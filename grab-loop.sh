@@ -36,6 +36,9 @@ DISPLAY_NAME="${DISPLAY_NAME:-arm-free-1}"
 RETRY_INTERVAL="${RETRY_INTERVAL:-120}"
 BOOT_VOLUME_SIZE_GB="${BOOT_VOLUME_SIZE_GB:-}"
 BOOT_VOLUME_VPUS_PER_GB="${BOOT_VOLUME_VPUS_PER_GB:-}"
+# 通知策略：默认**只在抢成功时推送**，异常退出只写容器日志。
+# 想让认证/参数类致命错误也推送，在 Northflank 加 NOTIFY_FATAL=true。
+NOTIFY_FATAL="${NOTIFY_FATAL:-false}"
 
 # ── 重建 OCI CLI 配置和 SSH 公钥 ────────────────────────────────────────────
 mkdir -p "$HOME/.oci" "$HOME/.ssh"
@@ -218,6 +221,11 @@ ch=""
 [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] && ch="$ch telegram"
 [ -n "${SMTP_HOST:-}" ] && [ -n "${MAIL_TO:-}" ] && ch="$ch 邮件"
 log "通知通道:${ch:- 无（只写容器日志，建议至少配一个）}"
+if [ "$NOTIFY_FATAL" = "true" ] || [ "$NOTIFY_FATAL" = "1" ]; then
+  log "通知策略: 成功 + 异常都推送（NOTIFY_FATAL=$NOTIFY_FATAL）"
+else
+  log "通知策略: 仅抢成功时推送（异常只记容器日志；如需告警设 NOTIFY_FATAL=true）"
+fi
 
 fatal_rounds=0
 
@@ -246,10 +254,10 @@ while true; do
   # 重试），所以重复推送没有意义，还会撞 Server酱 免费额度（每天 5 条）。
   # 只在第一次推告警，之后退避到 10 分钟并只记日志。
   fatal_rounds=$((fatal_rounds + 1))
-  if [ "$fatal_rounds" -eq 1 ]; then
-    notify "抢机异常退出 rc=$rc，属于认证/参数类致命错误（不是没容量），需要人工看容器日志处理。之后同类错误只记日志不再推送。" "Oracle ARM 抢机异常"
+  if [ "$fatal_rounds" -eq 1 ] && { [ "$NOTIFY_FATAL" = "true" ] || [ "$NOTIFY_FATAL" = "1" ]; }; then
+    notify "抢机异常退出 rc=$rc，属于认证/参数类致命错误（不是没容量），需要人工看容器日志处理。" "Oracle ARM 抢机异常"
   else
-    log "第 $fatal_rounds 次异常退出，已抑制推送（避免撞通知服务每日限额）"
+    log "第 $fatal_rounds 次异常退出（rc=$rc），按 NOTIFY_FATAL=$NOTIFY_FATAL 策略只记日志、不推送"
   fi
   sleep 600
 done
