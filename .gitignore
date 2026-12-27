@@ -6,3 +6,6 @@
 !*.env.example
 oci_api_key*
 .DS_Store
+
+# 本机迁移清单，含 OCID/指纹，绝不入库
+northflank-setup.txt
