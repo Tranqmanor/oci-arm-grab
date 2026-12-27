@@ -85,22 +85,94 @@ ids = [i["id"] for i in d.get("data", [])
 print(" ".join(ids))'
 }
 
-# ── 微信推送（没配 SERVERCHAN_KEY 就只打日志）───────────────────────────────
+# ── 通知：一次扇出到所有已配置的通道（缺哪个跳哪个，失败绝不影响抢机）────────
+# 可选通道（在 Northflank 变量里按需添加，不填就不启用）：
+#   SERVERCHAN_KEY                       Server酱 -> 个人微信（官方：永久免费，每天 5 条）
+#   WECOM_WEBHOOK                        企业微信/钉钉 群机器人 webhook（POST JSON）
+#   TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+#   SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / MAIL_FROM / MAIL_TO   邮件
+# 注意：云上出站 25 端口通常被封，邮件请用 465(SSL) 或 587(STARTTLS)。
 notify() {
   local msg="$1"
-  log "NOTIFY: $msg"
-  [ -n "${SERVERCHAN_KEY:-}" ] || return 0
-  python3 - "$SERVERCHAN_KEY" "$msg" <<'PY' || log "  serverchan 推送失败（忽略）"
-import sys, urllib.parse, urllib.request
-key, desp = sys.argv[1], sys.argv[2]
-url = "https://sctapi.ftqq.com/%s.send" % key
-data = urllib.parse.urlencode({"title": "Oracle ARM \u62a2\u5230\u4e86", "desp": desp}).encode()
-try:
-    urllib.request.urlopen(url, data=data, timeout=15).read()
-    print("serverchan ok")
-except Exception as exc:
-    print("serverchan error:", exc)
-    sys.exit(1)
+  local ttl="${2:-Oracle ARM 抢到了}"
+  log "NOTIFY: $ttl —— $msg"
+  NOTIFY_MSG="$msg" NOTIFY_TITLE="$ttl" python3 - <<'PY'
+import os, json, urllib.parse, urllib.request
+
+msg = os.environ.get("NOTIFY_MSG", "")
+title = os.environ.get("NOTIFY_TITLE", "Oracle ARM")
+sent, failed, used = [], [], []
+
+def post(url, data=None, ctype=None, timeout=15, expect=None):
+    hdr = {"Content-Type": ctype} if ctype else {}
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=hdr), timeout=timeout) as r:
+        body = r.read(500).decode("utf-8", "ignore")
+    # 这些服务即使 key 无效/当日超额也返回 HTTP 200，必须查响应体，
+    # 否则日志显示"已发送"而你根本收不到（最常见的静默失败）。
+    if expect and expect not in body:
+        raise RuntimeError("响应异常: " + body[:120].replace(chr(10), " "))
+    return body
+
+def go(name, fn):
+    used.append(name)
+    try:
+        fn()
+        sent.append(name)
+    except Exception as e:
+        detail = str(e)[:100] if isinstance(e, RuntimeError) else type(e).__name__
+        failed.append("%s(%s)" % (name, detail))
+
+key = os.environ.get("SERVERCHAN_KEY", "").strip()
+if key:
+    go("serverchan微信", lambda: post(
+        "https://sctapi.ftqq.com/%s.send" % key,
+        urllib.parse.urlencode({"title": title, "desp": msg}).encode(), expect='"code":0'))
+
+wecom = os.environ.get("WECOM_WEBHOOK", "").strip()
+if wecom:
+    go("企微群机器人", lambda: post(wecom, json.dumps(
+        {"msgtype": "text", "text": {"content": "%s\n%s" % (title, msg)}}).encode(),
+        "application/json", expect='"errcode":0'))
+
+tg_tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+tg_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+if tg_tok and tg_chat:
+    go("telegram", lambda: post(
+        "https://api.telegram.org/bot%s/sendMessage" % tg_tok,
+        json.dumps({"chat_id": tg_chat, "text": "%s\n%s" % (title, msg)}).encode(),
+        "application/json", expect='"ok":true'))
+
+smtp_host = os.environ.get("SMTP_HOST", "").strip()
+mail_to = os.environ.get("MAIL_TO", "").strip()
+if smtp_host and mail_to:
+    def send_mail():
+        import smtplib
+        from email.mime.text import MIMEText
+        port = int(os.environ.get("SMTP_PORT", "465") or 465)
+        user = os.environ.get("SMTP_USER", "")
+        pw = os.environ.get("SMTP_PASS", "")
+        frm = os.environ.get("MAIL_FROM", "") or user
+        m = MIMEText(msg, "plain", "utf-8")
+        m["Subject"], m["From"], m["To"] = title, frm, mail_to
+        if port == 465:
+            s = smtplib.SMTP_SSL(smtp_host, port, timeout=25)
+        else:
+            s = smtplib.SMTP(smtp_host, port, timeout=25)
+            s.ehlo()
+            s.starttls()
+            s.ehlo()
+        try:
+            if user:
+                s.login(user, pw)
+            s.sendmail(frm, [x.strip() for x in mail_to.split(",") if x.strip()], m.as_string())
+        finally:
+            s.quit()
+    go("邮件", send_mail)
+
+if used:
+    print("  通知: 成功=[%s]%s" % (",".join(sent) or "-", ("  失败=[" + ",".join(failed) + "]") if failed else ""))
+else:
+    print("  未配置任何通知通道（可设 SERVERCHAN_KEY / WECOM_WEBHOOK / TELEGRAM_BOT_TOKEN+TELEGRAM_CHAT_ID / SMTP_HOST+MAIL_TO）")
 PY
 }
 
@@ -138,6 +210,15 @@ finalize() {
 
 # ── 主循环 ────────────────────────────────────────────────────────────────────
 log "抢机容器启动：AD=$AVAILABILITY_DOMAIN shape=${OCPUS}OCPU/${MEMORY_GB}GB interval=${RETRY_INTERVAL}s"
+
+# 启动时就把通知通道配置情况打出来，免得抢到才发现没配
+ch=""
+[ -n "${SERVERCHAN_KEY:-}" ] && ch="$ch serverchan微信"
+[ -n "${WECOM_WEBHOOK:-}" ] && ch="$ch 企微机器人"
+[ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] && ch="$ch telegram"
+[ -n "${SMTP_HOST:-}" ] && [ -n "${MAIL_TO:-}" ] && ch="$ch 邮件"
+log "通知通道:${ch:- 无（只写容器日志，建议至少配一个）}"
+
 fatal_rounds=0
 
 while true; do
@@ -161,11 +242,15 @@ while true; do
     continue
   fi
 
-  # rc!=0：脚本判定为致命错误（认证/参数/权限类）。通知限流，别刷屏。
+  # rc!=0：bash 版脚本只在「认证/参数/权限」这类致命错误才退出（容量类它会自己
+  # 重试），所以重复推送没有意义，还会撞 Server酱 免费额度（每天 5 条）。
+  # 只在第一次推告警，之后退避到 10 分钟并只记日志。
   fatal_rounds=$((fatal_rounds + 1))
-  if [ $((fatal_rounds % 5)) -eq 1 ]; then
-    notify "抢机异常退出 rc=$rc（第 $fatal_rounds 轮）——多半是配置或权限问题，请看容器日志"
+  if [ "$fatal_rounds" -eq 1 ]; then
+    notify "抢机异常退出 rc=$rc，属于认证/参数类致命错误（不是没容量），需要人工看容器日志处理。之后同类错误只记日志不再推送。" "Oracle ARM 抢机异常"
+  else
+    log "第 $fatal_rounds 次异常退出，已抑制推送（避免撞通知服务每日限额）"
   fi
-  sleep 120
+  sleep 600
 done
 

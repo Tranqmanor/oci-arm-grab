@@ -285,6 +285,53 @@ docker run --rm --entrypoint oci oci-nf-test --version   # 3.99.1
 docker run --rm oci-nf-test                              # 应打印缺失变量清单并退出 1
 ```
 
+### 通知配置（抢到要第一时间知道）
+
+`grab-loop.sh` 的 `notify()` 会把消息**同时扇出**到所有已配置的通道，各通道独立容错——
+某个通道挂了只记日志，绝不影响抢机主流程。
+
+| 通道 | 需要设的变量 | 怎么拿 |
+|---|---|---|
+| **微信**（推荐，零成本） | `SERVERCHAN_KEY` | 去 https://sct.ftqq.com 用微信扫码登录，页面上就是你的 SendKey（形如 `SCTxxxxTxxxx`）。官方口径：**永久免费，每天 5 条**（新用户送 7 天 1000 条/天试用）。原理就是一个 HTTP 请求：`POST https://sctapi.ftqq.com/<SendKey>.send`，参数 `title` + `desp` |
+| **企业微信 / 钉钉群机器人** | `WECOM_WEBHOOK` | 在群里「群机器人 → 添加」得到的 webhook URL。两者 payload 兼容（`msgtype=text`） |
+| **Telegram** | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | @BotFather 建 bot 取 token；chat_id 调 `getUpdates` 取。**注意国内手机需要代理才能收到消息** |
+| **邮件** | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` / `MAIL_TO` | 见下面两条坑 |
+
+邮件的两个坑（不踩会一直发不出去）：
+
+1. **别用 25 端口**。云厂商默认封出站 25（Northflank 底层是 AWS/GCP），症状是连接超时。
+   用 **465（隐式 SSL，脚本默认）** 或 **587（STARTTLS）**，脚本按端口自动选。
+2. **QQ / 163 邮箱不能填登录密码**，要在邮箱设置里开启 POP3/SMTP 服务并生成**授权码**，
+   把授权码填进 `SMTP_PASS`：
+   - QQ：`SMTP_HOST=smtp.qq.com`、`SMTP_PORT=465`、`MAIL_FROM` 填完整邮箱
+   - 163：`SMTP_HOST=smtp.163.com`、`SMTP_PORT=465`
+   - Gmail：`SMTP_HOST=smtp.gmail.com`、`SMTP_PORT=465`，需 App Password
+
+脚本还会**校验响应体**：Server酱 / 企业微信即使 key 无效或当日超额，也照样返回
+HTTP 200，错误码藏在 body 里。不校验就会出现"日志说已发送、你一条都没收到"。
+（实测无效企微 webhook 返回的就是 `200 + {"errcode":93000...}`，已被正确判为失败。）
+
+容器启动时会打印识别到的通道，方便确认没配漏：
+
+```
+[..] 通知通道: serverchan微信 邮件
+```
+
+若显示 `无（只写容器日志，建议至少配一个）`，那抢到时只能主动去看 Northflank 日志。
+
+**不用等抢到就能验证通知**——在 Northflank 容器 Console 里执行：
+
+```bash
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+eval "$(awk '/^notify\(\) \{/,/^\}/' /app/grab-loop.sh)"
+notify "这是一条测试消息" "Northflank 通知测试"
+```
+
+会逐通道打印 `成功=[...] 失败=[...]`。
+
+另外：异常退出（认证/参数类致命错误）**只在第一次推送**，之后只记日志并退避到 10 分钟，
+因为 Server酱 免费档每天只有 5 条，反复推会把额度烧光、真抢到时反而收不到。
+
 ### 安全提醒
 
 - API 私钥现在存在第三方云。抢到之后建议去 OCI 控制台 **Profile → API keys**
