@@ -333,6 +333,17 @@ notify "这是一条测试消息" "Northflank 通知测试"
 免得日常噪音把 Server酱 的每日 5 条额度耗掉、真抢到时反而收不到。
 想连异常也推送，加变量 `NOTIFY_FATAL=true`（仍只在第一次推，之后退避 10 分钟）。
 
+**本项目实际采用的配置**（2026-12-27）：
+
+- ✅ `SERVERCHAN_KEY` —— 已用真实 key 从容器里发过一条，服务端返回 `code:0`、微信实收，链路确认通
+- ❌ 邮件 —— 暂不配置。原因：`tranqmanor@outlook.com` 只能收不能发，微软已在所有租户关闭
+  Basic Auth 并禁用 app password，SMTP 发信需 OAuth2（注册 Entra 应用），成本远超收益。
+  真要加邮件兜底，用 QQ/163 邮箱当发件方，或让 `notify()` 改走 HTTPS 邮件 API（Brevo 等）
+- `NOTIFY_FATAL` 保持默认 `false`：**只有抢成功才推送**
+
+⚠️ 变量加完必须 **Redeploy**，容器才会重新构建并拿到新变量；启动日志里的
+`通知通道:` 一行就是最直接的确认依据。
+
 ### 安全提醒
 
 - API 私钥现在存在第三方云。抢到之后建议去 OCI 控制台 **Profile → API keys**
