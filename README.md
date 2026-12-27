@@ -1,11 +1,23 @@
-# 关机也能抢：GitHub Actions 版轮询器
+# 关机也能抢：Northflank 常驻容器（当前主力）+ GitHub Actions 备份
 
-原理：GitHub 的免费 runner 按 cron（默认 `*/15`）跑这个 workflow，每次 job 内部再用
-`oci-arm-catcher.sh` 连续重试约 13 分钟（`RETRY_INTERVAL` 默认 120 秒）。
-你的电脑关不关机都不影响，抢到了还能用 Server酱 推微信。
+> **当前状态（2026-12-27）**：抢机主力已迁到 **Northflank 常驻容器**（`Dockerfile` +
+> `grab-loop.sh`），GitHub workflow 已 **disable**（可逆）。
+> 迁移原因与实测数据见下面第 8 节。部署清单见仓库根的 `northflank-setup.txt`
+> （该文件被 .gitignore 忽略，只存在本机）。
+>
+> 为什么不再推荐"多通道同时跑"：实测两条 120s 通道并发会让 Oracle 按
+> user/tenant 限流，把其中一条通道的整轮尝试全变成
+> `TooManyRequests`（见第 6 节 #45/#46 对照数据）。**单通道 24/7 才是正解。**
 
-> ⚠️ GitHub 的 cron **不保证精确**，实测 `*/15` 的真实间隔可能是 2~5 小时。
-> 想真正提高命中率，请让本机 `.\arm.ps1 grab-bg` 和 GitHub 通道**同时跑**。
+原理：`grab-loop.sh` 在容器里每轮先实时查一次 tenancy 里的 A1 实例，没有就调用
+`oci-arm-catcher.sh` 持续轮询 `LaunchInstance`；抢到后自动扩引导卷、改 VPUs、
+推 Server酱 微信，然后停止轮询（**绝不会再抢第二台**）。
+
+原来的 GitHub 路线：免费 runner 按 cron（`*/15`）跑 workflow，每次 job 内部连续
+重试约 13 分钟。你的电脑关不关机都不影响。
+
+> ⚠️ GitHub 的 cron **不保证精确**，实测 `*/15` 的真实间隔是 2~5 小时，
+> 所以它只适合当备份通道，不适合当主力。
 
 ## 1. 全自动（推荐）：一条命令建私有仓库 + push + 配 Secrets/Variables
 
@@ -213,3 +225,80 @@ Actions → *oci-arm-grab* → **Run workflow**。看日志：
 2. **先建一台免费的 AMD 小机器**（`VM.Standard.E2.1.Micro`，ARM 额度之外的另一份免费
    额度），在上面挂抢机脚本。控制台直接创建，如果也提示 out of capacity，就把这台
    小机器的创建也交给上面这个 workflow（把 `--shape` 换成 micro 即可）。
+
+## 8. Northflank 常驻容器（当前主力通道）
+
+### 为什么迁过去
+
+| 通道 | 问题 |
+|---|---|
+| 本机 `grab-bg` | **从睡眠恢复不算登录**，`Startup`/`HKCU Run` 不会重新触发；实测 2026-12-06 保活进程被硬杀后本地通道停摆 4.5 小时 |
+| GitHub Actions | cron 实测 2~5 小时才一轮，每轮只有 ~13 分钟窗口 |
+| 两条同时跑 | Oracle 按 user/tenant 限流，整轮尝试变 `TooManyRequests`（第 6 节数据） |
+
+Northflank 免费 Sandbox 给的是 **always-on、不休眠** 的常驻容器，正好补上这个洞。
+
+### 部署步骤
+
+1. 注册 https://app.northflank.com/signup —— **必须绑卡**（官方要求，只验证不扣款）
+2. 新建 project，region 随意（抢的是 Oracle 的容量，与出口 IP 无关）
+3. 建 **Service**（不是 Job），Source 选 Git repo `Tranqmanor/oci-arm-grab`，
+   用仓库根目录的 `Dockerfile` 构建
+4. 变量按 `northflank-setup.txt`（本机文件，含全部真实值）逐项填进去，
+   全部建成 **Secret / Locked** 类型，尤其 `OCI_API_KEY_PEM`
+5. **不填 port、不建 domain**（纯出站轮询），实例数 1
+6. 算力选 `nf-compute-50`（0.5 vCPU / 1GB ≈ $6/月，在 $20/月免费额度内）；
+   想更省用 `nf-compute-20`（0.2 vCPU / 512MiB ≈ $2.4/月）
+7. 部署后看容器日志，应出现：
+   ```
+   [..] 抢机容器启动：AD=yxBB:AP-SINGAPORE-1-AD-1 shape=2OCPU/12GB interval=120s
+   [..] 开始一轮轮询
+   === oci-arm-catcher started ... ===
+   [..] Attempt #1
+     -> InternalError: Out of host capacity.
+   ```
+
+### grab-loop.sh 干了什么（为什么不能裸跑 oci-arm-catcher.sh）
+
+上游 bash 版脚本**没有**「已有 A1 实例就停」的前置检查（PowerShell 版有
+`STOP_IF_A1_EXISTS`，bash 版没有）。容器随时可能被重启或回收，裸跑的后果是
+**再抢第二台** —— 两台 150GB 引导卷会超出 Always Free 的 200GB 块存储额度，
+可能开始计费。所以 `grab-loop.sh` 每轮先做：
+
+1. `oci compute instance list` 实时查 A1（过滤 `VM.Standard.A1*` 且非 `TERMINATED`）
+   → **有实例就收尾并停止轮询，绝不建第二台**。每轮从 API 实查，不存本地状态，
+   所以容器重启后依然幂等
+2. 没有 → 跑 `oci-arm-catcher.sh`
+3. 抢到（rc=0）→ 扩引导卷到 `BOOT_VOLUME_SIZE_GB`、设 `BOOT_VOLUME_VPUS_PER_GB`、
+   推 Server酱 → 进入停手状态
+4. rc≠0 → 通知限流（每 5 轮一次，避免刷屏）→ 120 秒后自动重来
+
+缺必填变量时会**直接列出缺哪几个并退出**，不会跑到一半才失败。
+
+### 本地冒烟测试（已做，Docker 29.6.1）
+
+```powershell
+cd oci-grab-cloud
+# 国内网络建议换源，否则 38MB 的 oci 包在 ~38kB/s 下要等十几分钟
+docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t oci-nf-test .
+docker run --rm --entrypoint oci oci-nf-test --version   # 3.99.1
+docker run --rm oci-nf-test                              # 应打印缺失变量清单并退出 1
+```
+
+### 安全提醒
+
+- API 私钥现在存在第三方云。抢到之后建议去 OCI 控制台 **Profile → API keys**
+  删掉或更换这把 key
+- 更稳妥：为抢机单独建一个只授予 compute 相关权限的 IAM 用户来生成 key
+- 免费档官方标注 "should not be used for production applications"，容器可能被回收；
+  因为有每轮实时 A1 检查，回收/重启都是安全的
+
+### 想切回 GitHub 备份（可逆）
+
+```powershell
+# 重新启用 workflow（workflow id = 391585841）
+Invoke-RestMethod -Method Put -Uri 'https://api.github.com/repos/Tranqmanor/oci-arm-grab/actions/workflows/391585841/enable' `
+  -Headers @{Authorization="Bearer <PAT>"; 'X-GitHub-Api-Version'='2022-11-28'}
+```
+注意：启用后**别和本机 grab-bg 同时高频跑**，否则又会撞限流。
+
